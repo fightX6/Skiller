@@ -1,3 +1,5 @@
+//! Git 命令封装，统一处理认证、超时和本地仓库安全检查。
+
 use std::fs;
 use std::io::{BufRead, BufReader};
 #[cfg(unix)]
@@ -13,11 +15,21 @@ use crate::error::SkillerError;
 use crate::utils::shell::get_shell_command;
 
 #[derive(Debug, Clone, Default)]
+/// Git 认证配置。
 pub struct GitAuthConfig {
     pub auth_method: Option<String>,
     pub username: Option<String>,
     pub token: Option<String>,
     pub ssh_key: Option<String>,
+}
+
+/// 本地 Git 仓库的只读状态快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitRepositoryState {
+    pub branch: String,
+    pub upstream: Option<String>,
+    pub remote_url: Option<String>,
+    pub is_worktree_clean: bool,
 }
 
 fn looks_like_private_key(value: &str) -> bool {
@@ -280,6 +292,86 @@ fn run_git_command(
     }
 }
 
+/// 执行只读 Git 命令并返回去除首尾空白的标准输出。
+fn run_git_output(args: &[&str], working_dir: &Path) -> Result<String, SkillerError> {
+    let output = get_shell_command("git")
+        .args(args)
+        .current_dir(working_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|error| {
+            SkillerError::GitError(format!("Unable to inspect Git repository: {error}"))
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(SkillerError::GitError(if stderr.is_empty() {
+            format!(
+                "Git inspection failed with exit code {:?}",
+                output.status.code()
+            )
+        } else {
+            format!("Git inspection failed: {stderr}")
+        }));
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// 尝试执行可选 Git 查询，查询条件不存在时返回空值。
+fn try_git_output(args: &[&str], working_dir: &Path) -> Option<String> {
+    run_git_output(args, working_dir)
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
+/// 读取本地仓库的分支、上游、远程地址和完整工作区状态。
+pub fn inspect_repository_state(local_path: &Path) -> Result<GitRepositoryState, SkillerError> {
+    let inside_work_tree = run_git_output(&["rev-parse", "--is-inside-work-tree"], local_path)?;
+    if inside_work_tree != "true" {
+        return Err(SkillerError::ValidationError(format!(
+            "Selected path is not a Git repository: {}",
+            local_path.display()
+        )));
+    }
+
+    let branch = try_git_output(&["symbolic-ref", "--quiet", "--short", "HEAD"], local_path)
+        .unwrap_or_else(|| "HEAD".to_string());
+    let upstream = try_git_output(
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+        local_path,
+    );
+
+    // 优先展示上游所属远程；无上游时退回第一个已配置远程。
+    let remote_name = upstream
+        .as_deref()
+        .and_then(|value| value.split('/').next())
+        .map(str::to_string)
+        .or_else(|| {
+            try_git_output(&["remote"], local_path)
+                .and_then(|value| value.lines().next().map(str::to_string))
+        });
+    let remote_url = remote_name
+        .as_deref()
+        .and_then(|remote| try_git_output(&["remote", "get-url", remote], local_path));
+    let status = run_git_output(
+        &["status", "--porcelain", "--untracked-files=normal"],
+        local_path,
+    )?;
+
+    Ok(GitRepositoryState {
+        branch,
+        upstream,
+        remote_url,
+        is_worktree_clean: status.is_empty(),
+    })
+}
+
 pub fn clone_repo(
     url: &str,
     branch: Option<&str>,
@@ -368,4 +460,110 @@ pub fn pull_repo(
         "git pull",
         None,
     )
+}
+
+/// 在当前分支及其上游之间执行仅快进拉取，不切换分支或修改脏工作区。
+pub fn pull_current_upstream_ff_only(
+    local_path: &Path,
+    auth: &GitAuthConfig,
+) -> Result<(), SkillerError> {
+    const PULL_TIMEOUT: Duration = Duration::from_secs(60);
+
+    // 调用方必须先确认工作区干净且存在上游；此处再次依赖 Git 的安全校验。
+    run_git_command(
+        &["pull", "--ff-only"],
+        Some(local_path),
+        auth,
+        PULL_TIMEOUT,
+        "git pull",
+        None,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    //! Git 本地仓库状态保护测试。
+
+    use super::*;
+
+    /// 在临时目录创建带初始提交的 Git 仓库。
+    fn create_test_repo() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "skiller-git-state-test-{}",
+            Uuid::new_v4().as_simple()
+        ));
+        fs::create_dir_all(&path).expect("create repo directory");
+
+        for args in [
+            vec!["init"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Skiller Test"],
+        ] {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&path)
+                .status()
+                .expect("run git setup");
+            assert!(status.success());
+        }
+
+        fs::write(path.join("README.md"), "initial\n").expect("write initial file");
+        assert!(Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(&path)
+            .status()
+            .expect("git add")
+            .success());
+        assert!(Command::new("git")
+            .args(["commit", "-m", "initial"])
+            .current_dir(&path)
+            .status()
+            .expect("git commit")
+            .success());
+        path
+    }
+
+    /// 验证干净仓库会被识别为可安全同步。
+    #[test]
+    fn inspect_repository_state_reports_clean_worktree() {
+        let path = create_test_repo();
+        let state = inspect_repository_state(&path).expect("inspect repository");
+        assert!(state.is_worktree_clean);
+        assert!(state.upstream.is_none());
+        fs::remove_dir_all(path).expect("remove test repo");
+    }
+
+    /// 验证未跟踪文件会阻止远程拉取。
+    #[test]
+    fn inspect_repository_state_detects_untracked_changes() {
+        let path = create_test_repo();
+        fs::write(path.join("untracked.txt"), "local change\n").expect("write untracked file");
+        let state = inspect_repository_state(&path).expect("inspect repository");
+        assert!(!state.is_worktree_clean);
+        fs::remove_dir_all(path).expect("remove test repo");
+    }
+
+    /// 验证已暂存和未暂存修改都会被识别为本地变更。
+    #[test]
+    fn inspect_repository_state_detects_staged_and_unstaged_changes() {
+        let path = create_test_repo();
+        fs::write(path.join("README.md"), "unstaged\n").expect("write unstaged change");
+        assert!(
+            !inspect_repository_state(&path)
+                .expect("inspect unstaged repository")
+                .is_worktree_clean
+        );
+        assert!(Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(&path)
+            .status()
+            .expect("stage change")
+            .success());
+        assert!(
+            !inspect_repository_state(&path)
+                .expect("inspect staged repository")
+                .is_worktree_clean
+        );
+        fs::remove_dir_all(path).expect("remove test repo");
+    }
 }

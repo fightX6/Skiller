@@ -1,5 +1,7 @@
+//! 仓库 Git 同步流程集成测试。
+
 use skiller::db::connection::create_test_connection;
-use skiller::models::repo::CreateRepoRequest;
+use skiller::models::repo::{CreateRepoRequest, RepoType};
 use skiller::services::repo_service;
 
 #[test]
@@ -9,8 +11,10 @@ fn test_add_repo_public_github() {
 
     let request = CreateRepoRequest {
         name: "Test Repo".to_string(),
-        url: "https://github.com/octocat/Hello-World.git".to_string(),
-        branch: "master".to_string(),
+        repo_type: RepoType::Remote,
+        url: Some("https://github.com/octocat/Hello-World.git".to_string()),
+        local_path: None,
+        branch: Some("master".to_string()),
         description: None,
         skill_relative_path: None,
         auth_method: None,
@@ -32,8 +36,10 @@ fn test_scan_skills_empty_repo() {
     // Test with repo that has no skills
     let request = CreateRepoRequest {
         name: "Empty Repo".to_string(),
-        url: "https://github.com/example/empty.git".to_string(),
-        branch: "main".to_string(),
+        repo_type: RepoType::Remote,
+        url: Some("https://github.com/example/empty.git".to_string()),
+        local_path: None,
+        branch: Some("main".to_string()),
         description: None,
         skill_relative_path: None,
         auth_method: None,

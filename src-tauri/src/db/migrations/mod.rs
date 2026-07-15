@@ -1,9 +1,12 @@
+//! 数据库增量迁移模块注册入口。
+
 pub mod v1;
 pub mod v10;
 pub mod v11;
 pub mod v12;
 pub mod v13;
 pub mod v14;
+pub mod v15;
 pub mod v2;
 pub mod v3;
 pub mod v4;
@@ -14,6 +17,7 @@ pub mod v8;
 pub mod v9;
 use rusqlite::Connection;
 
+/// 按版本顺序执行幂等迁移。
 pub fn run_migrations(conn: &Connection) -> Result<(), crate::error::SkillerError> {
     v1::seed_initial_data(conn)?;
     v2::migrate_tag_hierarchy(conn)?;
@@ -29,5 +33,7 @@ pub fn run_migrations(conn: &Connection) -> Result<(), crate::error::SkillerErro
     v12::fix_global_paths(conn)?;
     v13::add_global_skills_project(conn)?;
     v14::add_clawhub_sources_table(conn)?;
+    // 本地仓库依赖来源字段和规范化路径唯一索引。
+    v15::add_local_repository_support(conn)?;
     Ok(())
 }

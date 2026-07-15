@@ -149,9 +149,18 @@ export interface Repo {
   token?: string | null
   ssh_key?: string | null
   sync_schedule?: string | null
+  repo_type: RepoType
 }
 
-export interface CreateRepoRequest {
+export type RepoType = 'remote' | 'local'
+
+export type RepoSyncAction =
+  | 'pulled_and_scanned'
+  | 'scanned_only_no_upstream'
+  | 'scanned_only_dirty_worktree'
+
+export interface CreateRemoteRepoRequest {
+  repo_type: 'remote'
   name: string
   url: string
   branch: string
@@ -163,6 +172,16 @@ export interface CreateRepoRequest {
   ssh_key?: string
   sync_schedule?: string
 }
+
+export interface CreateLocalRepoRequest {
+  repo_type: 'local'
+  name: string
+  local_path: string
+  description?: string
+  skill_relative_path?: string
+}
+
+export type CreateRepoRequest = CreateRemoteRepoRequest | CreateLocalRepoRequest
 
 export interface UpdateRepoRequest {
   id: string
@@ -183,6 +202,7 @@ export interface RepoSyncEvent {
   repo: Repo | null
   error: string | null
   recovery_action?: 'reclone' | null
+  sync_action?: RepoSyncAction | null
 }
 
 export interface RepoCloneProgress {
@@ -493,3 +513,4 @@ export interface DuplicateCheckResult {
 }
 
 export * from './sort'
+// 前后端共享的应用领域类型定义。

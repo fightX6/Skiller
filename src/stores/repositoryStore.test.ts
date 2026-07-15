@@ -1,7 +1,10 @@
+// 仓库状态管理的兼容性与刷新动作测试。
+
 import { beforeEach, describe, expect, it } from 'vitest'
 import type { Repo } from '../types'
 import { useRepositoryStore } from './repositoryStore'
 
+/** 创建测试仓库实体。 */
 function createRepo(overrides: Partial<Repo> = {}): Repo {
   return {
     id: 'repo-1',
@@ -19,6 +22,7 @@ function createRepo(overrides: Partial<Repo> = {}): Repo {
     username: null,
     token: null,
     ssh_key: '~/.ssh/id_rsa',
+    repo_type: 'remote',
     ...overrides,
   }
 }
@@ -36,6 +40,7 @@ describe('repositoryStore', () => {
       cloningRepository: false,
       cloneProgress: null,
       syncingRepositoryIds: [],
+      lastSyncActions: {},
     })
   })
 
@@ -66,5 +71,20 @@ describe('repositoryStore', () => {
     expect(repo.ssh_key).toBe('~/.ssh/id_rsa')
     expect(repo.last_sync).toBe('2026-04-08T12:00:00Z')
     expect(useRepositoryStore.getState().syncingRepositoryIds).toEqual([])
+  })
+
+  it('records why a local repository skipped remote synchronization', () => {
+    useRepositoryStore.setState({
+      repositories: [createRepo({ repo_type: 'local' })],
+      syncingRepositoryIds: ['repo-1'],
+    })
+
+    useRepositoryStore.getState().markRepositorySyncCompleted(
+      createRepo({ repo_type: 'local' }),
+      'scanned_only_dirty_worktree',
+    )
+
+    expect(useRepositoryStore.getState().lastSyncActions['repo-1'])
+      .toBe('scanned_only_dirty_worktree')
   })
 })

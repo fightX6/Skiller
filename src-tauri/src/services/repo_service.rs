@@ -1,3 +1,5 @@
+//! 仓库管理服务，负责远程副本与用户本地仓库的安全生命周期。
+
 use rusqlite::Connection;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -5,10 +7,18 @@ use uuid::Uuid;
 
 use crate::commands::repo::ImportableSkill;
 use crate::error::SkillerError;
-use crate::models::repo::{CreateRepoRequest, Repo, UpdateRepoRequest};
+use crate::models::repo::{CreateRepoRequest, Repo, RepoSyncAction, RepoType, UpdateRepoRequest};
 use crate::models::skill::{CreateSkillRequest, SourceMetadata};
 use crate::services::skill_service;
 use crate::utils::markdown::parse_skill_markdown;
+
+/// 仓库刷新结果，包含远程修复动作与实际同步分支。
+#[derive(Debug, Clone)]
+pub struct RepoRefreshResult {
+    pub repo: Repo,
+    pub recovered_by_reclone: bool,
+    pub sync_action: RepoSyncAction,
+}
 
 fn build_git_auth_config(
     auth_method: Option<&str>,
@@ -30,6 +40,64 @@ fn normalize_skill_relative_path(value: Option<&str>) -> Option<String> {
         .filter(|value| !value.is_empty())
         .map(|value| value.trim_matches('/').to_string())
         .filter(|value| !value.is_empty())
+}
+
+/// 将数据库文本映射为仓库来源，未知旧值按远程仓库兼容处理。
+fn repo_type_from_db(value: String) -> RepoType {
+    if value == "local" {
+        RepoType::Local
+    } else {
+        RepoType::Remote
+    }
+}
+
+/// 将本地仓库路径转换为平台稳定的绝对唯一值。
+fn normalize_local_repo_path(local_path: &Path) -> Result<String, SkillerError> {
+    let canonical = local_path.canonicalize().map_err(|error| {
+        SkillerError::ValidationError(format!(
+            "Local repository path is unavailable: {} ({error})",
+            local_path.display()
+        ))
+    })?;
+    let normalized = canonical.to_string_lossy().replace('\\', "/");
+
+    #[cfg(windows)]
+    let normalized = normalized.to_lowercase();
+
+    Ok(normalized)
+}
+
+/// 校验本地路径并读取不会修改工作区的 Git 状态。
+fn validate_local_repo(
+    local_path: &Path,
+) -> Result<crate::utils::git::GitRepositoryState, SkillerError> {
+    let metadata = fs::metadata(local_path).map_err(|error| {
+        let message = match error.kind() {
+            std::io::ErrorKind::NotFound => "Local repository directory does not exist",
+            std::io::ErrorKind::PermissionDenied => "Local repository directory is not accessible",
+            _ => "Local repository directory is unavailable",
+        };
+        SkillerError::ValidationError(format!("{message}: {} ({error})", local_path.display()))
+    })?;
+    if !metadata.is_dir() {
+        return Err(SkillerError::ValidationError(format!(
+            "Selected local repository path is not a directory: {}",
+            local_path.display()
+        )));
+    }
+
+    // 单独读取 Git 元数据，以区分不存在与权限不足。
+    let git_metadata_path = local_path.join(".git");
+    fs::metadata(&git_metadata_path).map_err(|error| {
+        let message = match error.kind() {
+            std::io::ErrorKind::NotFound => "Selected path is not a Git repository",
+            std::io::ErrorKind::PermissionDenied => "Git metadata is not accessible",
+            _ => "Git metadata is unavailable",
+        };
+        SkillerError::ValidationError(format!("{message}: {} ({error})", local_path.display()))
+    })?;
+
+    crate::utils::git::inspect_repository_state(local_path)
 }
 
 fn is_repo_checkout_usable(local_path: &Path) -> bool {
@@ -55,6 +123,12 @@ fn recreate_repo_checkout(
     local_path: &Path,
     auth_config: &crate::utils::git::GitAuthConfig,
 ) -> Result<(), SkillerError> {
+    // 用户本地目录永远不能进入删除并重新克隆的远程修复流程。
+    if repo.repo_type == RepoType::Local {
+        return Err(SkillerError::ValidationError(
+            "Local repositories cannot be re-cloned by Skiller".to_string(),
+        ));
+    }
     remove_path_if_exists(local_path)?;
 
     if let Some(parent) = local_path.parent() {
@@ -70,9 +144,12 @@ fn recreate_repo_checkout(
     )
 }
 
+/// 查询全部仓库并映射来源类型。
 pub fn get_repos(conn: &Connection) -> Result<Vec<Repo>, SkillerError> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, url, local_path, branch, last_sync, is_builtin, created_at, updated_at, description, skill_relative_path, auth_method, username, token, ssh_key FROM repos",
+        "SELECT id, name, url, local_path, branch, last_sync, is_builtin, created_at, updated_at,
+                description, skill_relative_path, auth_method, username, token, ssh_key, repo_type
+         FROM repos",
     )?;
 
     let repos = stmt.query_map([], |row| {
@@ -92,6 +169,7 @@ pub fn get_repos(conn: &Connection) -> Result<Vec<Repo>, SkillerError> {
             username: row.get(12)?,
             token: row.get(13)?,
             ssh_key: row.get(14)?,
+            repo_type: repo_type_from_db(row.get(15)?),
         })
     })?;
 
@@ -103,20 +181,47 @@ pub fn get_repos(conn: &Connection) -> Result<Vec<Repo>, SkillerError> {
     Ok(result)
 }
 
+/// 按仓库来源添加远程副本或直接纳管本地目录，并持续上报进度。
 pub fn add_repo_with_progress<F: FnMut(String)>(
     conn: &Connection,
     request: CreateRepoRequest,
     mut on_progress: F,
 ) -> Result<Repo, SkillerError> {
+    match request.repo_type {
+        RepoType::Remote => add_remote_repo_with_progress(conn, request, &mut on_progress),
+        RepoType::Local => add_local_repo_with_progress(conn, request, &mut on_progress),
+    }
+}
+
+/// 克隆远程仓库并建立初始 Skill 索引。
+fn add_remote_repo_with_progress<F: FnMut(String)>(
+    conn: &Connection,
+    request: CreateRepoRequest,
+    on_progress: &mut F,
+) -> Result<Repo, SkillerError> {
     let id = Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
     let local_path = get_repo_storage_path(&id);
+    let url = request
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| SkillerError::ValidationError("Repository URL is required".to_string()))?
+        .to_string();
+    let branch = request
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("main")
+        .to_string();
 
     if let Some(parent) = local_path.parent() {
         fs::create_dir_all(parent)?;
     }
 
-    on_progress(format!("Cloning {} ...", request.url));
+    on_progress(format!("Cloning {url} ..."));
 
     let auth_config = build_git_auth_config(
         request.auth_method.as_deref(),
@@ -130,8 +235,8 @@ pub fn add_repo_with_progress<F: FnMut(String)>(
     };
 
     crate::utils::git::clone_repo_with_auth(
-        &request.url,
-        Some(&request.branch),
+        &url,
+        Some(&branch),
         &local_path,
         &auth_config,
         Some(&mut progress_callback),
@@ -150,14 +255,16 @@ pub fn add_repo_with_progress<F: FnMut(String)>(
     let ssh_key = request.ssh_key.clone();
 
     conn.execute(
-        "INSERT INTO repos (id, name, url, local_path, branch, last_sync, is_builtin, created_at, updated_at, description, skill_relative_path, auth_method, username, token, ssh_key) 
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        "INSERT INTO repos (
+            id, name, url, local_path, branch, last_sync, is_builtin, created_at, updated_at,
+            description, skill_relative_path, auth_method, username, token, ssh_key, repo_type
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'remote')",
         rusqlite::params![
             id,
             request.name,
-            request.url,
+            url,
             local_path.to_string_lossy(),
-            request.branch,
+            branch,
             now,
             now,
             now,
@@ -173,84 +280,79 @@ pub fn add_repo_with_progress<F: FnMut(String)>(
     let repo = get_repo_by_id(conn, &id)?;
 
     on_progress("Scanning skills...".to_string());
-    let skills_count = scan_and_create_skills(conn, &repo)?;
+    let discovered = discover_repo_skills(&repo)?;
+    let skills_count = discovered.len();
+    replace_repo_skills(conn, &repo, discovered)?;
     on_progress(format!("Done. Found {} skill(s).", skills_count));
 
     Ok(repo)
 }
 
-pub fn add_repo(conn: &Connection, request: CreateRepoRequest) -> Result<Repo, SkillerError> {
-    let id = Uuid::new_v4().to_string();
-    let now = chrono::Utc::now().to_rfc3339();
-    let local_path = get_repo_storage_path(&id);
-
-    if let Some(parent) = local_path.parent() {
-        fs::create_dir_all(parent)?;
+/// 校验并直接纳管用户已有的本地 Git 仓库。
+fn add_local_repo_with_progress<F: FnMut(String)>(
+    conn: &Connection,
+    request: CreateRepoRequest,
+    on_progress: &mut F,
+) -> Result<Repo, SkillerError> {
+    let requested_path = request
+        .local_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            SkillerError::ValidationError("Local repository path is required".to_string())
+        })?;
+    let local_path = PathBuf::from(requested_path);
+    let state = validate_local_repo(&local_path)?;
+    let normalized_local_path = normalize_local_repo_path(&local_path)?;
+    let duplicate_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM repos WHERE normalized_local_path = ?1)",
+        rusqlite::params![&normalized_local_path],
+        |row| row.get(0),
+    )?;
+    if duplicate_exists {
+        return Err(SkillerError::ValidationError(
+            "This local repository has already been added".to_string(),
+        ));
     }
 
-    println!(
-        "Cloning repository {} to {}",
-        request.url,
-        local_path.display()
-    );
-
-    let auth_config = build_git_auth_config(
-        request.auth_method.as_deref(),
-        request.username.as_deref(),
-        request.token.as_deref(),
-        request.ssh_key.as_deref(),
-    );
-
-    crate::utils::git::clone_repo_with_auth(
-        &request.url,
-        Some(&request.branch),
-        &local_path,
-        &auth_config,
-        None,
-    )?;
-
-    println!("Repository cloned successfully, saving to database");
-
-    let description = request.description.clone();
-    let skill_relative_path = normalize_skill_relative_path(request.skill_relative_path.as_deref());
-    let auth_method = request
-        .auth_method
-        .clone()
-        .unwrap_or_else(|| "ssh".to_string());
-    let username = request.username.clone();
-    let token = request.token.clone();
-    let ssh_key = request.ssh_key.clone();
-
-    conn.execute(
-        "INSERT INTO repos (id, name, url, local_path, branch, last_sync, is_builtin, created_at, updated_at, description, skill_relative_path, auth_method, username, token, ssh_key) 
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-        rusqlite::params![
-            id,
-            request.name,
-            request.url,
-            local_path.to_string_lossy(),
-            request.branch,
-            now,
-            now,
-            now,
-            description,
-            skill_relative_path,
-            auth_method,
-            username,
-            token,
-            ssh_key
-        ],
-    )?;
-
-    let repo = get_repo_by_id(conn, &id)?;
-
-    println!("Scanning skills in repository");
-    let skills_count = scan_and_create_skills(conn, &repo)?;
-    println!("Created {} skills", skills_count);
-
-    Ok(repo)
+    let id = Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().to_rfc3339();
+    let repo = Repo {
+        id: id.clone(),
+        name: request.name,
+        url: state.remote_url.unwrap_or_default(),
+        local_path: Some(local_path.to_string_lossy().to_string()),
+        branch: state.branch,
+        last_sync: Some(now.clone()),
+        is_builtin: false,
+        created_at: now.clone(),
+        updated_at: now,
+        description: request.description,
+        skill_relative_path: normalize_skill_relative_path(request.skill_relative_path.as_deref()),
+        auth_method: None,
+        username: None,
+        token: None,
+        ssh_key: None,
+        repo_type: RepoType::Local,
+    };
+    on_progress("Scanning local repository skills...".to_string());
+    let discovered = discover_repo_skills(&repo)?;
+    let skills_count = discovered.len();
+    let tx = conn.unchecked_transaction()?;
+    insert_repo(&tx, &repo, Some(&normalized_local_path))?;
+    create_discovered_skills(&tx, discovered)?;
+    tx.commit()?;
+    on_progress(format!("Done. Found {} skill(s).", skills_count));
+    get_repo_by_id(conn, &id)
 }
 
+/// 无进度回调地添加仓库，供内部调用和测试复用。
+pub fn add_repo(conn: &Connection, request: CreateRepoRequest) -> Result<Repo, SkillerError> {
+    add_repo_with_progress(conn, request, |_| {})
+}
+
+/// 更新仓库可编辑元数据，不允许切换来源或替换本地路径。
 pub fn update_repo(conn: &Connection, request: UpdateRepoRequest) -> Result<Repo, SkillerError> {
     let now = chrono::Utc::now().to_rfc3339();
 
@@ -316,23 +418,28 @@ pub fn update_repo(conn: &Connection, request: UpdateRepoRequest) -> Result<Repo
     get_repo_by_id(conn, &request.id)
 }
 
-pub fn refresh_repo(conn: &Connection, id: &str) -> Result<(Repo, bool), SkillerError> {
-    let repo = get_repo_by_id(conn, id)?;
+/// 按仓库来源执行远程刷新或本地安全刷新。
+pub fn refresh_repo(conn: &Connection, id: &str) -> Result<RepoRefreshResult, SkillerError> {
+    let mut repo = get_repo_by_id(conn, id)?;
     let now = chrono::Utc::now().to_rfc3339();
 
     let local_path = match &repo.local_path {
         Some(path) if !path.is_empty() => PathBuf::from(path),
-        _ => {
+        _ if repo.repo_type == RepoType::Remote => {
             let generated_path = get_repo_storage_path(&repo.id);
             conn.execute(
                 "UPDATE repos SET local_path = ?1 WHERE id = ?2",
                 rusqlite::params![generated_path.to_string_lossy(), &repo.id],
             )?;
+            repo.local_path = Some(generated_path.to_string_lossy().to_string());
             generated_path
         }
+        _ => {
+            return Err(SkillerError::ValidationError(
+                "Local repository path is missing".to_string(),
+            ))
+        }
     };
-
-    println!("Pulling repository {}", repo.name);
 
     let auth_config = build_git_auth_config(
         repo.auth_method.as_deref(),
@@ -341,40 +448,60 @@ pub fn refresh_repo(conn: &Connection, id: &str) -> Result<(Repo, bool), Skiller
         repo.ssh_key.as_deref(),
     );
 
-    let recovered_by_reclone = if is_repo_checkout_usable(&local_path) {
-        crate::utils::git::pull_repo(&local_path, &repo.branch, &auth_config)?;
-        false
-    } else {
-        recreate_repo_checkout(&repo, &local_path, &auth_config)?;
-        true
+    let (recovered_by_reclone, sync_action) = match repo.repo_type {
+        RepoType::Remote => {
+            let recovered = if is_repo_checkout_usable(&local_path) {
+                crate::utils::git::pull_repo(&local_path, &repo.branch, &auth_config)?;
+                false
+            } else {
+                recreate_repo_checkout(&repo, &local_path, &auth_config)?;
+                true
+            };
+            (recovered, RepoSyncAction::PulledAndScanned)
+        }
+        RepoType::Local => {
+            let state = validate_local_repo(&local_path)?;
+            // 刷新时以 Git 当前状态覆盖添加时保存的展示元数据。
+            repo.branch = state.branch.clone();
+            repo.url = state.remote_url.clone().unwrap_or_default();
+            if !state.is_worktree_clean {
+                // 脏工作区只扫描，绝不 stash、切换分支或拉取。
+                (false, RepoSyncAction::ScannedOnlyDirtyWorktree)
+            } else if state.upstream.is_none() {
+                (false, RepoSyncAction::ScannedOnlyNoUpstream)
+            } else {
+                crate::utils::git::pull_current_upstream_ff_only(&local_path, &auth_config)?;
+                (false, RepoSyncAction::PulledAndScanned)
+            }
+        }
     };
-
-    println!("Pull successful, updating skills");
-
-    delete_repo_skills(conn, id)?;
-
-    let skills_count = scan_and_create_skills(conn, &repo)?;
-    println!("Re-scanned {} skills", skills_count);
-
-    conn.execute(
-        "UPDATE repos SET last_sync = ?1, updated_at = ?2 WHERE id = ?3",
-        rusqlite::params![now, now, id],
-    )?;
+    let discovered = discover_repo_skills(&repo)?;
+    replace_repo_skills_and_mark_synced(conn, &repo, discovered, &now)?;
 
     let updated_repo = get_repo_by_id(conn, id)?;
-    Ok((updated_repo, recovered_by_reclone))
+    Ok(RepoRefreshResult {
+        repo: updated_repo,
+        recovered_by_reclone,
+        sync_action,
+    })
 }
 
+/// 删除仓库记录与关联索引，不执行任何文件系统删除。
 pub fn delete_repo(conn: &Connection, id: &str) -> Result<(), SkillerError> {
-    conn.execute("DELETE FROM repos WHERE id = ?1", rusqlite::params![id])?;
+    let tx = conn.unchecked_transaction()?;
+    delete_repo_skills(&tx, id)?;
+    tx.execute("DELETE FROM repos WHERE id = ?1", rusqlite::params![id])?;
+    tx.commit()?;
     Ok(())
 }
 
+/// 计算远程仓库在 Skiller 管理目录中的存储位置。
 fn get_repo_storage_path(repo_id: &str) -> PathBuf {
     let home = dirs::home_dir().expect("Unable to get home directory");
     home.join(".skiller").join("repos").join(repo_id)
 }
 
+/// 删除仓库关联的数据库 Skill 记录，不触碰仓库内文件。
 fn delete_repo_skills(conn: &Connection, repo_id: &str) -> Result<(), SkillerError> {
     let skills = skill_service::get_skills_by_repo_id(conn, repo_id)?;
 
@@ -385,9 +512,50 @@ fn delete_repo_skills(conn: &Connection, repo_id: &str) -> Result<(), SkillerErr
     Ok(())
 }
 
+/// 插入仓库记录，并可选保存规范化本地路径。
+fn insert_repo(
+    conn: &Connection,
+    repo: &Repo,
+    normalized_local_path: Option<&str>,
+) -> Result<(), SkillerError> {
+    conn.execute(
+        "INSERT INTO repos (
+            id, name, url, local_path, branch, last_sync, is_builtin, created_at, updated_at,
+            description, skill_relative_path, auth_method, username, token, ssh_key, repo_type,
+            normalized_local_path
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+        rusqlite::params![
+            repo.id,
+            repo.name,
+            repo.url,
+            repo.local_path,
+            repo.branch,
+            repo.last_sync,
+            repo.is_builtin,
+            repo.created_at,
+            repo.updated_at,
+            repo.description,
+            repo.skill_relative_path,
+            repo.auth_method,
+            repo.username,
+            repo.token,
+            repo.ssh_key,
+            match repo.repo_type {
+                RepoType::Remote => "remote",
+                RepoType::Local => "local",
+            },
+            normalized_local_path,
+        ],
+    )?;
+    Ok(())
+}
+
+/// 按 ID 查询单个仓库。
 fn get_repo_by_id(conn: &Connection, id: &str) -> Result<Repo, SkillerError> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, url, local_path, branch, last_sync, is_builtin, created_at, updated_at, description, skill_relative_path, auth_method, username, token, ssh_key FROM repos WHERE id = ?1"
+        "SELECT id, name, url, local_path, branch, last_sync, is_builtin, created_at, updated_at,
+                description, skill_relative_path, auth_method, username, token, ssh_key, repo_type
+         FROM repos WHERE id = ?1",
     )?;
 
     stmt.query_row(rusqlite::params![id], |row| {
@@ -407,15 +575,17 @@ fn get_repo_by_id(conn: &Connection, id: &str) -> Result<Repo, SkillerError> {
             username: row.get(12)?,
             token: row.get(13)?,
             ssh_key: row.get(14)?,
+            repo_type: repo_type_from_db(row.get(15)?),
         })
     })
     .map_err(|_| SkillerError::RepoNotFound(id.to_string()))
 }
 
-fn scan_and_create_skills(conn: &Connection, repo: &Repo) -> Result<usize, SkillerError> {
+/// 扫描仓库并构造待写入的 Skill 请求，不提前修改数据库。
+fn discover_repo_skills(repo: &Repo) -> Result<Vec<CreateSkillRequest>, SkillerError> {
     let local_path = match &repo.local_path {
         Some(path) => PathBuf::from(path),
-        None => return Ok(0),
+        None => return Ok(Vec::new()),
     };
 
     let skill_relative_path = repo
@@ -431,29 +601,27 @@ fn scan_and_create_skills(conn: &Connection, repo: &Repo) -> Result<usize, Skill
     };
 
     if !scan_base_path.exists() {
-        eprintln!(
-            "Warning: Skill directory does not exist: {}",
+        return Err(SkillerError::ValidationError(format!(
+            "Skill directory does not exist: {}",
             scan_base_path.display()
-        );
-        return Ok(0);
+        )));
     }
 
     if !scan_base_path.is_dir() {
-        eprintln!(
-            "Warning: Skill path is not a directory: {}",
+        return Err(SkillerError::ValidationError(format!(
+            "Skill path is not a directory: {}",
             scan_base_path.display()
-        );
-        return Ok(0);
+        )));
     }
 
-    let mut skills_created = 0;
     let mut found_skill_dirs: Vec<PathBuf> = Vec::new();
 
     if scan_base_path.join("SKILL.md").exists() {
         found_skill_dirs.push(scan_base_path.clone());
     }
 
-    find_all_skill_directories(&scan_base_path, &mut found_skill_dirs, 0);
+    find_all_skill_directories(&scan_base_path, &mut found_skill_dirs, 0)?;
+    let mut discovered = Vec::new();
 
     for skill_dir in found_skill_dirs {
         let skill_name = skill_dir
@@ -485,27 +653,17 @@ fn scan_and_create_skills(conn: &Connection, repo: &Repo) -> Result<usize, Skill
                     sanitized_name
                 };
 
-                match skill_service::create_skill(
-                    conn,
-                    CreateSkillRequest {
-                        name: final_name,
-                        description,
-                        file_path: skill_md.to_string_lossy().to_string(),
-                        source: "repository".to_string(),
-                        source_metadata: Some(SourceMetadata::Repository {
-                            repo_id: repo.id.clone(),
-                        }),
-                        repo_id: Some(repo.id.clone()),
-                        tags: vec![],
-                    },
-                ) {
-                    Ok(_) => {
-                        skills_created += 1;
-                    }
-                    Err(e) => {
-                        eprintln!("Warning: Failed to create skill {}: {}", skill_name, e);
-                    }
-                }
+                discovered.push(CreateSkillRequest {
+                    name: final_name,
+                    description,
+                    file_path: skill_md.to_string_lossy().to_string(),
+                    source: "repository".to_string(),
+                    source_metadata: Some(SourceMetadata::Repository {
+                        repo_id: repo.id.clone(),
+                    }),
+                    repo_id: Some(repo.id.clone()),
+                    tags: vec![],
+                });
             }
             Err(e) => {
                 eprintln!("Warning: Failed to parse {}: {}", skill_md.display(), e);
@@ -513,14 +671,80 @@ fn scan_and_create_skills(conn: &Connection, repo: &Repo) -> Result<usize, Skill
         }
     }
 
-    Ok(skills_created)
+    Ok(discovered)
+}
+
+/// 在单个事务内用新扫描结果替换仓库 Skill 索引。
+fn replace_repo_skills(
+    conn: &Connection,
+    repo: &Repo,
+    discovered: Vec<CreateSkillRequest>,
+) -> Result<(), SkillerError> {
+    let tx = conn.unchecked_transaction()?;
+    delete_repo_skills(&tx, &repo.id)?;
+    create_discovered_skills(&tx, discovered)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// 在同一事务中替换 Skill 索引并保存本次刷新读取到的仓库元数据。
+fn replace_repo_skills_and_mark_synced(
+    conn: &Connection,
+    repo: &Repo,
+    discovered: Vec<CreateSkillRequest>,
+    synced_at: &str,
+) -> Result<(), SkillerError> {
+    let tx = conn.unchecked_transaction()?;
+    delete_repo_skills(&tx, &repo.id)?;
+    create_discovered_skills(&tx, discovered)?;
+
+    if repo.repo_type == RepoType::Local {
+        // 本地仓库的分支和远程地址可能在 Skiller 外部发生变化。
+        tx.execute(
+            "UPDATE repos SET url = ?1, branch = ?2, last_sync = ?3, updated_at = ?4 WHERE id = ?5",
+            rusqlite::params![repo.url, repo.branch, synced_at, synced_at, repo.id],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE repos SET last_sync = ?1, updated_at = ?2 WHERE id = ?3",
+            rusqlite::params![synced_at, synced_at, repo.id],
+        )?;
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
+/// 将完整扫描结果写入当前数据库连接或事务。
+fn create_discovered_skills(
+    conn: &Connection,
+    discovered: Vec<CreateSkillRequest>,
+) -> Result<(), SkillerError> {
+    for request in discovered {
+        skill_service::create_skill(conn, request)?;
+    }
+    Ok(())
+}
+
+/// 扫描并事务化替换仓库 Skill，保留旧测试与内部调用入口。
+#[cfg(test)]
+fn scan_and_create_skills(conn: &Connection, repo: &Repo) -> Result<usize, SkillerError> {
+    let discovered = discover_repo_skills(repo)?;
+    let count = discovered.len();
+    replace_repo_skills(conn, repo, discovered)?;
+    Ok(count)
 }
 
 const MAX_SCAN_DEPTH: usize = 5;
 
-fn find_all_skill_directories(base: &Path, results: &mut Vec<PathBuf>, depth: usize) {
+/// 递归发现 Skill 目录，并将目录读取失败返回给刷新事务。
+fn find_all_skill_directories(
+    base: &Path,
+    results: &mut Vec<PathBuf>,
+    depth: usize,
+) -> Result<(), SkillerError> {
     if depth > MAX_SCAN_DEPTH {
-        return;
+        return Ok(());
     }
 
     let skip_dirs = [
@@ -538,37 +762,40 @@ fn find_all_skill_directories(base: &Path, results: &mut Vec<PathBuf>, depth: us
         "Cargo.lock",
     ];
 
-    if let Ok(entries) = fs::read_dir(base) {
-        for entry in entries.flatten() {
-            let path = entry.path();
+    for entry in fs::read_dir(base)? {
+        let path = entry?.path();
 
-            if path.is_file() {
-                continue;
-            }
-
-            let dir_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-
-            if skip_dirs.contains(&dir_name) {
-                continue;
-            }
-
-            if path.join("SKILL.md").exists() {
-                results.push(path.clone());
-                continue;
-            }
-
-            find_all_skill_directories(&path, results, depth + 1);
+        if path.is_file() {
+            continue;
         }
+
+        let dir_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+        if skip_dirs.contains(&dir_name) {
+            continue;
+        }
+
+        if path.join("SKILL.md").exists() {
+            results.push(path.clone());
+            continue;
+        }
+
+        find_all_skill_directories(&path, results, depth + 1)?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    //! 仓库扫描、本地纳管与刷新安全测试。
+
     use super::*;
     use crate::db::connection::create_test_connection;
     use crate::services::skill_service;
+    use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    /// 创建测试使用的唯一临时目录。
     fn unique_temp_dir(prefix: &str) -> PathBuf {
         let unique_id = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -580,6 +807,7 @@ mod tests {
         dir
     }
 
+    /// 构造测试仓库实体。
     fn create_repo(local_path: &Path, skill_relative_path: Option<&str>) -> Repo {
         Repo {
             id: "repo-1".to_string(),
@@ -597,13 +825,17 @@ mod tests {
             username: None,
             token: None,
             ssh_key: None,
+            repo_type: RepoType::Remote,
         }
     }
 
+    /// 向测试数据库插入仓库记录。
     fn insert_repo(conn: &Connection, repo: &Repo) {
         conn.execute(
-            "INSERT INTO repos (id, name, url, local_path, branch, last_sync, is_builtin, created_at, updated_at, description, skill_relative_path, auth_method, username, token, ssh_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            "INSERT INTO repos (
+                id, name, url, local_path, branch, last_sync, is_builtin, created_at, updated_at,
+                description, skill_relative_path, auth_method, username, token, ssh_key, repo_type
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             rusqlite::params![
                 repo.id,
                 repo.name,
@@ -620,9 +852,61 @@ mod tests {
                 repo.username,
                 repo.token,
                 repo.ssh_key,
+                match repo.repo_type {
+                    RepoType::Remote => "remote",
+                    RepoType::Local => "local",
+                },
             ],
         )
         .expect("insert repo");
+    }
+
+    /// 初始化带首个提交的本地 Git 仓库。
+    fn init_local_git_repo(prefix: &str) -> PathBuf {
+        let repo_dir = unique_temp_dir(prefix);
+        for args in [
+            vec!["init"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Skiller Test"],
+        ] {
+            assert!(Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .status()
+                .expect("run git setup")
+                .success());
+        }
+        fs::write(repo_dir.join("README.md"), "initial\n").expect("write initial file");
+        assert!(Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(&repo_dir)
+            .status()
+            .expect("git add")
+            .success());
+        assert!(Command::new("git")
+            .args(["commit", "-m", "initial"])
+            .current_dir(&repo_dir)
+            .status()
+            .expect("git commit")
+            .success());
+        repo_dir
+    }
+
+    /// 构造本地仓库添加请求。
+    fn create_local_repo_request(name: &str, local_path: &Path) -> CreateRepoRequest {
+        CreateRepoRequest {
+            name: name.to_string(),
+            repo_type: RepoType::Local,
+            url: None,
+            local_path: Some(local_path.to_string_lossy().to_string()),
+            branch: None,
+            description: None,
+            skill_relative_path: None,
+            auth_method: None,
+            username: None,
+            token: None,
+            ssh_key: None,
+        }
     }
 
     #[test]
@@ -873,10 +1157,191 @@ mod tests {
 
         fs::remove_dir_all(&repo_dir).expect("cleanup temp dir");
     }
+
+    /// 验证有效本地 Git 仓库可以直接纳管并扫描 Skill。
+    #[test]
+    fn add_local_repo_references_existing_directory_and_scans_skills() {
+        let conn = create_test_connection().expect("create test db");
+        let repo_dir = init_local_git_repo("local-add");
+        let skill_dir = repo_dir.join("skills").join("local-skill");
+        fs::create_dir_all(&skill_dir).expect("create skill directory");
+        fs::write(skill_dir.join("SKILL.md"), "---\nname: Local Skill\n---\n")
+            .expect("write skill");
+        let repo = add_repo(&conn, create_local_repo_request("Local Repo", &repo_dir))
+            .expect("add local repo");
+        let skills =
+            skill_service::get_skills_by_repo_id(&conn, &repo.id).expect("load local repo skills");
+        let expected_path = repo_dir.to_string_lossy().to_string();
+        assert_eq!(repo.repo_type, RepoType::Local);
+        assert_eq!(repo.local_path.as_deref(), Some(expected_path.as_str()));
+        assert_eq!(skills.len(), 1);
+        assert!(repo_dir.exists());
+        fs::remove_dir_all(repo_dir).expect("cleanup local repo");
+    }
+
+    /// 验证同一规范化本地路径不能重复添加。
+    #[test]
+    fn add_local_repo_rejects_duplicate_normalized_path() {
+        let conn = create_test_connection().expect("create test db");
+        let repo_dir = init_local_git_repo("local-duplicate");
+        add_repo(&conn, create_local_repo_request("Local Repo 1", &repo_dir))
+            .expect("add first local repo");
+        let duplicate = add_repo(
+            &conn,
+            create_local_repo_request("Local Repo 2", &repo_dir.join(".")),
+        );
+        assert!(matches!(duplicate, Err(SkillerError::ValidationError(_))));
+        fs::remove_dir_all(repo_dir).expect("cleanup local repo");
+    }
+
+    /// 验证普通文件会被明确识别为非目录，而不是误报为路径不存在。
+    #[test]
+    fn validate_local_repo_reports_regular_file_as_not_directory() {
+        let parent = unique_temp_dir("local-file-validation");
+        let file_path = parent.join("repository.txt");
+        fs::write(&file_path, "not a directory\n").expect("write regular file");
+
+        let error = validate_local_repo(&file_path).expect_err("reject regular file");
+        assert!(error.to_string().contains("not a directory"));
+
+        fs::remove_dir_all(parent).expect("cleanup temp directory");
+    }
+
+    /// 验证脏工作区刷新只扫描且不改变本地文件和分支。
+    #[test]
+    fn refresh_local_repo_with_changes_skips_pull_and_preserves_worktree() {
+        let conn = create_test_connection().expect("create test db");
+        let repo_dir = init_local_git_repo("local-dirty-refresh");
+        let skill_dir = repo_dir.join("skills").join("dirty-skill");
+        fs::create_dir_all(&skill_dir).expect("create skill directory");
+        let skill_path = skill_dir.join("SKILL.md");
+        fs::write(&skill_path, "---\nname: Dirty Skill\n---\n").expect("write dirty skill");
+        let repo = add_repo(&conn, create_local_repo_request("Dirty Repo", &repo_dir))
+            .expect("add local repo");
+        let branch_before = crate::utils::git::inspect_repository_state(&repo_dir)
+            .expect("inspect before refresh")
+            .branch;
+        let result = refresh_repo(&conn, &repo.id).expect("refresh dirty local repo");
+        let branch_after = crate::utils::git::inspect_repository_state(&repo_dir)
+            .expect("inspect after refresh")
+            .branch;
+        assert_eq!(result.sync_action, RepoSyncAction::ScannedOnlyDirtyWorktree);
+        assert_eq!(branch_before, branch_after);
+        assert_eq!(
+            fs::read_to_string(&skill_path).expect("read preserved skill"),
+            "---\nname: Dirty Skill\n---\n"
+        );
+        fs::remove_dir_all(repo_dir).expect("cleanup local repo");
+    }
+
+    /// 验证干净但无上游的本地仓库只扫描本地内容。
+    #[test]
+    fn refresh_clean_local_repo_without_upstream_scans_only() {
+        let conn = create_test_connection().expect("create test db");
+        let repo_dir = init_local_git_repo("local-no-upstream");
+        let skill_dir = repo_dir.join("skills").join("committed-skill");
+        fs::create_dir_all(&skill_dir).expect("create skill directory");
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: Committed Skill\n---\n",
+        )
+        .expect("write skill");
+        assert!(Command::new("git")
+            .args(["add", "."])
+            .current_dir(&repo_dir)
+            .status()
+            .expect("git add skill")
+            .success());
+        assert!(Command::new("git")
+            .args(["commit", "-m", "add skill"])
+            .current_dir(&repo_dir)
+            .status()
+            .expect("git commit skill")
+            .success());
+        let repo = add_repo(&conn, create_local_repo_request("No Upstream", &repo_dir))
+            .expect("add local repo");
+        let result = refresh_repo(&conn, &repo.id).expect("refresh local repo");
+        assert_eq!(result.sync_action, RepoSyncAction::ScannedOnlyNoUpstream);
+        fs::remove_dir_all(repo_dir).expect("cleanup local repo");
+    }
+
+    /// 验证刷新会同步外部变更后的当前分支和远程地址。
+    #[test]
+    fn refresh_local_repo_updates_current_branch_and_remote_url() {
+        let conn = create_test_connection().expect("create test db");
+        let repo_dir = init_local_git_repo("local-metadata-refresh");
+        let repo = add_repo(&conn, create_local_repo_request("Metadata Repo", &repo_dir))
+            .expect("add local repo");
+
+        assert!(Command::new("git")
+            .args(["branch", "-M", "refreshed-branch"])
+            .current_dir(&repo_dir)
+            .status()
+            .expect("rename branch")
+            .success());
+        assert!(Command::new("git")
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://example.com/refreshed.git"
+            ])
+            .current_dir(&repo_dir)
+            .status()
+            .expect("add remote")
+            .success());
+
+        let result = refresh_repo(&conn, &repo.id).expect("refresh local repo");
+        assert_eq!(result.repo.branch, "refreshed-branch");
+        assert_eq!(result.repo.url, "https://example.com/refreshed.git");
+
+        fs::remove_dir_all(repo_dir).expect("cleanup local repo");
+    }
+
+    /// 验证删除本地仓库只移除数据库记录，不删除用户目录。
+    #[test]
+    fn delete_local_repo_preserves_user_directory() {
+        let conn = create_test_connection().expect("create test db");
+        let repo_dir = init_local_git_repo("local-delete");
+        let repo = add_repo(&conn, create_local_repo_request("Delete Repo", &repo_dir))
+            .expect("add local repo");
+        delete_repo(&conn, &repo.id).expect("delete local repo record");
+        assert!(repo_dir.exists());
+        assert!(get_repo_by_id(&conn, &repo.id).is_err());
+        fs::remove_dir_all(repo_dir).expect("cleanup local repo");
+    }
+
+    /// 验证扫描失败时旧 Skill 索引保持不变。
+    #[test]
+    fn refresh_scan_failure_preserves_existing_skill_index() {
+        let conn = create_test_connection().expect("create test db");
+        let repo_dir = init_local_git_repo("local-scan-failure");
+        let skill_dir = repo_dir.join("skills").join("stable-skill");
+        fs::create_dir_all(&skill_dir).expect("create skill directory");
+        fs::write(skill_dir.join("SKILL.md"), "---\nname: Stable Skill\n---\n")
+            .expect("write skill");
+        let repo = add_repo(&conn, create_local_repo_request("Stable Repo", &repo_dir))
+            .expect("add local repo");
+        conn.execute(
+            "UPDATE repos SET skill_relative_path = 'missing-directory' WHERE id = ?1",
+            rusqlite::params![repo.id],
+        )
+        .expect("set missing scan path");
+        assert!(refresh_repo(&conn, &repo.id).is_err());
+        let skills =
+            skill_service::get_skills_by_repo_id(&conn, &repo.id).expect("load preserved skills");
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "Stable Skill");
+        fs::remove_dir_all(repo_dir).expect("cleanup local repo");
+    }
 }
 
-pub fn repair_repo(conn: &Connection, id: &str) -> Result<Repo, SkillerError> {
+/// 修复远程管理副本；本地仓库只执行安全刷新，绝不重新克隆。
+pub fn repair_repo(conn: &Connection, id: &str) -> Result<RepoRefreshResult, SkillerError> {
     let repo = get_repo_by_id(conn, id)?;
+    if repo.repo_type == RepoType::Local {
+        return refresh_repo(conn, id);
+    }
     let local_path = get_repo_storage_path(&repo.id);
 
     let auth_config = build_git_auth_config(
@@ -897,10 +1362,14 @@ pub fn repair_repo(conn: &Connection, id: &str) -> Result<Repo, SkillerError> {
         ],
     )?;
 
-    delete_repo_skills(conn, id)?;
-    scan_and_create_skills(conn, &repo)?;
-
-    get_repo_by_id(conn, id)
+    let updated_repo = get_repo_by_id(conn, id)?;
+    let discovered = discover_repo_skills(&updated_repo)?;
+    replace_repo_skills(conn, &updated_repo, discovered)?;
+    Ok(RepoRefreshResult {
+        repo: updated_repo,
+        recovered_by_reclone: true,
+        sync_action: RepoSyncAction::PulledAndScanned,
+    })
 }
 
 pub fn list_importable_skills(

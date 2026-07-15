@@ -1,3 +1,5 @@
+// 仓库卡片，展示来源、地址、本地路径和同步时间。
+
 import { useAppStore } from '../../stores/appStore'
 import type { Repo } from '../../types'
 
@@ -8,6 +10,7 @@ interface RepositoryCardProps {
   style?: React.CSSProperties
 }
 
+/** 高亮仓库搜索命中的文本片段。 */
 function HighlightText({ text, query }: { text: string; query: string }) {
   if (!query.trim()) return <>{text}</>
   
@@ -30,6 +33,7 @@ function HighlightText({ text, query }: { text: string; query: string }) {
   )
 }
 
+/** 渲染单个仓库摘要卡片。 */
 export function RepositoryCard({ repository, query, onClick, style }: RepositoryCardProps) {
   const { language } = useAppStore()
   const description = repository.description || (language === 'zh' ? '无简介' : 'No description')
@@ -52,6 +56,9 @@ export function RepositoryCard({ repository, query, onClick, style }: Repository
   }
   
   const localPath = repository.local_path || `~/.skiller/repository/${repository.id}/`
+  const sourceLabel = repository.repo_type === 'local'
+    ? (language === 'zh' ? '本地' : 'Local')
+    : (language === 'zh' ? '远程' : 'Remote')
   
   return (
     <article className="repo-card" onClick={onClick} style={style}>
@@ -65,11 +72,15 @@ export function RepositoryCard({ repository, query, onClick, style }: Repository
               {language === 'zh' ? '内置' : 'Built-in'}
             </span>
           )}
+          <span className={`repo-source-badge ${repository.repo_type}`}>
+            {sourceLabel}
+          </span>
         </div>
         {description && description !== (language === 'zh' ? '无简介' : 'No description') && (
           <div className="repo-card-desc">{truncateText(description, 80)}</div>
         )}
         <div className="repo-card-meta">
+          {repository.url && (
           <div className="repo-meta-item">
             <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" className="w-3 h-3 flex-shrink-0" strokeWidth="1.5">
               <path d="M12.586 4.586a2 2 0 112.828 2.828l-3 3a2 2 0 01-2.828 0" strokeLinecap="round" strokeLinejoin="round" />
@@ -79,6 +90,7 @@ export function RepositoryCard({ repository, query, onClick, style }: Repository
               <HighlightText text={truncateText(repository.url, 50)} query={query} />
             </span>
           </div>
+          )}
           <div className="repo-meta-item">
             <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" className="w-3 h-3 flex-shrink-0" strokeWidth="1.5">
               <path d="M3 7h5l2 2h7v7H3z" strokeLinecap="round" strokeLinejoin="round" />

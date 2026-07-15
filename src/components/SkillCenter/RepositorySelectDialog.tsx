@@ -1,3 +1,5 @@
+// Skill 导入仓库选择弹窗与仓库刷新状态处理。
+
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { X, GitBranch, Folder, Search, CheckSquare, Square, ArrowRight, AlertCircle, ExternalLink, Tag, Plus, RefreshCw } from 'lucide-react'
@@ -57,6 +59,7 @@ function flattenTree(nodes: TreeNode[]): TreeNode['tag'][] {
   return result
 }
 
+/** 渲染仓库与 Skill 选择、刷新和导入流程。 */
 export function RepositorySelectDialog({
   isOpen,
   onClose,
@@ -185,6 +188,7 @@ export function RepositorySelectDialog({
     }
   }, [])
 
+  /** 刷新选中仓库并记录实际同步动作。 */
   const handleSyncRepository = useCallback(async (repo: Repo) => {
     const requestId = crypto.randomUUID()
     activeRequestIdRef.current = requestId
@@ -202,14 +206,24 @@ export function RepositorySelectDialog({
         }
 
         if (payload.status === 'success' && payload.repo) {
-          markRepositorySyncCompleted(payload.repo)
+          markRepositorySyncCompleted(payload.repo, payload.sync_action)
           await fetchRepositorySkills(repo.id)
           const latestSkills = useRepositoryStore.getState().repositorySkills.filter((skill) => skill.repo_id === repo.id)
           setSyncResultMap(prev => {
             const next = new Map(prev)
             next.set(repo.id, {
               status: 'success',
-              message: language === 'zh' ? `同步成功，发现 ${latestSkills.length} 个技能` : `Sync complete. Found ${latestSkills.length} skills.`
+              message: payload.sync_action === 'scanned_only_dirty_worktree'
+                ? (language === 'zh'
+                    ? `检测到本地变更，已跳过远程同步并扫描 ${latestSkills.length} 个技能`
+                    : `Local changes detected. Remote sync skipped; scanned ${latestSkills.length} skills.`)
+                : payload.sync_action === 'scanned_only_no_upstream'
+                  ? (language === 'zh'
+                      ? `无远程跟踪分支，已扫描 ${latestSkills.length} 个本地技能`
+                      : `No upstream branch. Scanned ${latestSkills.length} local skills.`)
+                  : (language === 'zh'
+                      ? `同步成功，发现 ${latestSkills.length} 个技能`
+                      : `Sync complete. Found ${latestSkills.length} skills.`)
             })
             return next
           })

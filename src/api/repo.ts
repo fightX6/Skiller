@@ -1,3 +1,5 @@
+// 仓库管理 Tauri IPC 客户端。
+
 import { invoke } from './tauri'
 import type { Repo, CreateRepoRequest, UpdateRepoRequest } from '../types'
 
@@ -13,10 +15,12 @@ export interface RepoSkillCount {
 }
 
 export const repoApi = {
+  /** 获取全部远程与本地仓库。 */
   list: async (): Promise<Repo[]> => {
     return await invoke('get_repos')
   },
   
+  /** 添加远程仓库或直接纳管已有本地仓库。 */
   add: async (request: CreateRepoRequest): Promise<Repo> => {
     return await invoke('add_repo', { request })
   },

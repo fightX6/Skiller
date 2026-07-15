@@ -1,3 +1,5 @@
+// 应用概览使用的轻量仓库状态。
+
 import { create } from 'zustand'
 import type { Repo } from '../types'
 import { repoApi } from '../api/repo'
@@ -30,9 +32,10 @@ export const useRepoStore = create<RepoState>((set) => ({
     }
   },
   
+  // 该轻量入口只创建远程仓库，本地仓库由完整仓库管理页面添加。
   addRepo: async (name, url, branch) => {
     try {
-      const repo = await repoApi.add({ name, url, branch })
+      const repo = await repoApi.add({ repo_type: 'remote', name, url, branch })
       set((state) => ({ repos: [...state.repos, repo] }))
     } catch (error) {
       set({ error: String(error) })

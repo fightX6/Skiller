@@ -23,6 +23,7 @@ const mockRepos: Repo[] = [
     branch: 'main',
     last_sync: '2024-01-01T00:00:00Z',
     is_builtin: false,
+    repo_type: 'remote',
     created_at: '2024-01-01T00:00:00Z',
     updated_at: '2024-01-01T00:00:00Z',
     description: 'A demo repository',
@@ -36,6 +37,7 @@ const mockRepos: Repo[] = [
     branch: 'develop',
     last_sync: '2024-01-02T00:00:00Z',
     is_builtin: false,
+    repo_type: 'remote',
     created_at: '2024-01-02T00:00:00Z',
     updated_at: '2024-01-02T00:00:00Z',
   },
@@ -330,3 +332,4 @@ describe('RepositorySelectDialog', () => {
     })
   })
 })
+// 仓库选择与 Skill 导入测试。

@@ -18,6 +18,7 @@ const repositories: Repo[] = [
     branch: 'main',
     last_sync: null,
     is_builtin: false,
+    repo_type: 'remote',
     created_at: '2026-04-15T00:00:00Z',
     updated_at: '2026-04-15T00:00:00Z',
   },
@@ -29,6 +30,7 @@ const repositories: Repo[] = [
     branch: 'main',
     last_sync: null,
     is_builtin: false,
+    repo_type: 'remote',
     created_at: '2026-04-15T00:00:00Z',
     updated_at: '2026-04-15T00:00:00Z',
   },
@@ -132,3 +134,4 @@ describe('RepositoryManagementPage', () => {
     )
   })
 })
+// 仓库管理页面交互测试。

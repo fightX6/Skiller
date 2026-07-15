@@ -1,3 +1,5 @@
+// 仓库详情抽屉，负责刷新、修复、导入和本地仓库安全提示。
+
 import React, { useState, useCallback, useEffect, useRef, useMemo } from 'react'
 import { flushSync } from 'react-dom'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
@@ -57,17 +59,41 @@ function gitUrlToHttps(url: string): string {
   return url
 }
 
+/** 根据刷新动作生成不会误导用户的同步结果文案。 */
+function formatSyncResultMessage(
+  syncAction: RepoSyncEvent['sync_action'],
+  skillCount: number,
+  language: 'zh' | 'en',
+): string {
+  if (syncAction === 'scanned_only_dirty_worktree') {
+    return language === 'zh'
+      ? `检测到本地变更，本次未从远程同步；已扫描 ${skillCount} 个技能`
+      : `Local changes detected. Remote sync was skipped; scanned ${skillCount} skills.`
+  }
+  if (syncAction === 'scanned_only_no_upstream') {
+    return language === 'zh'
+      ? `仓库没有远程跟踪分支，已仅扫描本地内容，发现 ${skillCount} 个技能`
+      : `No upstream branch. Scanned local content only and found ${skillCount} skills.`
+  }
+  return language === 'zh'
+    ? `同步成功，发现 ${skillCount} 个技能`
+    : `Sync complete. Found ${skillCount} skills.`
+}
+
+/** 渲染仓库详情并协调刷新、修复、导入和删除操作。 */
 export function RepositoryDetailDrawer({ repository, isOpen, onClose, onNavigateToSkill }: RepositoryDetailDrawerProps) {
   const { language } = useAppStore()
   const { deleteRepository, syncRepository, updateRepository, repairRepository, fetchRepositorySkills, repositorySkills, syncingRepositoryIds, markRepositorySyncCompleted, markRepositorySyncFailed } = useRepositoryStore()
   const { importSkillFromRepository, skills: existingSkills, deleteSkill, updateSkillTags, refreshSkillData } = useSkillContext()
   const { tree: tagTree, fetchTree: fetchTagTree } = useTagTreeStore()
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
   const [editingField, setEditingField] = useState<string | null>(null)
   const [editValue, setEditValue] = useState('')
   const [showAuthToken, setShowAuthToken] = useState(false)
   const [syncError, setSyncError] = useState<string | null>(null)
+  const [folderAccessError, setFolderAccessError] = useState<string | null>(null)
   const [syncResultMessage, setSyncResultMessage] = useState<string | null>(null)
   const [syncProgressMessage, setSyncProgressMessage] = useState<string | null>(null)
   const [skillSearchKeyword, setSkillSearchKeyword] = useState('')
@@ -127,6 +153,8 @@ export function RepositoryDetailDrawer({ repository, isOpen, onClose, onNavigate
 
   useEffect(() => {
     setSyncError(null)
+    setFolderAccessError(null)
+    setDeleteError(null)
     setSyncResultMessage(null)
     setSyncProgressMessage(null)
     setPreviewSkill(null)
@@ -144,7 +172,7 @@ export function RepositoryDetailDrawer({ repository, isOpen, onClose, onNavigate
       return
     }
 
-    setSyncProgressMessage(language === 'zh' ? '正在拉取仓库并扫描技能，请稍候...' : 'Pulling repository and scanning skills...')
+    setSyncProgressMessage(language === 'zh' ? '正在刷新仓库并扫描技能，请稍候...' : 'Refreshing repository and scanning skills...')
 
     const longRunningTimer = window.setTimeout(() => {
       setSyncProgressMessage(language === 'zh' ? '仓库较大或网络较慢，仍在处理中...' : 'This is taking longer than usual. The sync is still running...')
@@ -160,18 +188,26 @@ export function RepositoryDetailDrawer({ repository, isOpen, onClose, onNavigate
     }
   }, [editingField])
   
+  /** 删除仓库记录，并在数据库删除失败时保留确认框和可见错误。 */
   const handleDeleteRepository = useCallback(async () => {
     if (!repository) return
-    
+
+    setDeleteError(null)
     try {
       await deleteRepository(repository.id)
       setDeleteConfirmOpen(false)
       onClose()
     } catch (error) {
+      // 删除失败时仓库记录和本地目录均应保留，等待用户重试或取消。
+      const detail = normalizeErrorMessage(error)
+      setDeleteError(language === 'zh'
+        ? `删除仓库失败，请稍后重试：${detail}`
+        : `Failed to delete the repository. Try again later: ${detail}`)
       console.error('Failed to delete repository:', error)
     }
-  }, [repository, deleteRepository, onClose])
+  }, [repository, deleteRepository, onClose, language])
   
+  /** 刷新仓库并按实际动作展示安全同步结果。 */
   const handleSyncRepository = useCallback(async () => {
     if (!repository) return
 
@@ -181,7 +217,7 @@ export function RepositoryDetailDrawer({ repository, isOpen, onClose, onNavigate
     flushSync(() => {
       setSyncError(null)
       setSyncResultMessage(null)
-      setSyncProgressMessage(language === 'zh' ? '正在拉取仓库并扫描技能，请稍候...' : 'Pulling repository and scanning skills...')
+      setSyncProgressMessage(language === 'zh' ? '正在刷新仓库并扫描技能，请稍候...' : 'Refreshing repository and scanning skills...')
     })
 
     try {
@@ -197,27 +233,15 @@ export function RepositoryDetailDrawer({ repository, isOpen, onClose, onNavigate
         }
 
         if (payload.status === 'success' && payload.repo) {
-          markRepositorySyncCompleted(payload.repo)
+          markRepositorySyncCompleted(payload.repo, payload.sync_action)
           await fetchRepositorySkills(repository.id)
           const latestSkills = useRepositoryStore.getState().repositorySkills.filter((skill) => skill.repo_id === repository.id)
           const recoveredByReclone = payload.recovery_action === 'reclone'
-          setSyncResultMessage(
-            latestSkills.length > 0
-              ? (recoveredByReclone
-                  ? (language === 'zh'
-                      ? `本地仓库已自动重建并同步成功，发现 ${latestSkills.length} 个技能`
-                      : `Local repository was rebuilt automatically. Sync complete with ${latestSkills.length} skills found.`)
-                  : (language === 'zh'
-                      ? `同步成功，发现 ${latestSkills.length} 个技能`
-                      : `Sync complete. Found ${latestSkills.length} skills.`))
-              : (recoveredByReclone
-                  ? (language === 'zh'
-                      ? '本地仓库已自动重建并同步成功，但未发现技能'
-                      : 'Local repository was rebuilt automatically. Sync complete, but no skills were found.')
-                  : (language === 'zh'
-                      ? '同步成功，但未发现技能'
-                      : 'Sync complete, but no skills were found.')),
-          )
+          setSyncResultMessage(recoveredByReclone
+            ? (language === 'zh'
+                ? `远程仓库副本已自动重建，发现 ${latestSkills.length} 个技能`
+                : `The remote repository checkout was rebuilt and ${latestSkills.length} skills were found.`)
+            : formatSyncResultMessage(payload.sync_action, latestSkills.length, language))
         } else {
           markRepositorySyncFailed(repository.id)
           setSyncError(payload.error || (language === 'zh' ? '同步失败' : 'Sync failed'))
@@ -234,6 +258,7 @@ export function RepositoryDetailDrawer({ repository, isOpen, onClose, onNavigate
     }
   }, [repository, syncRepository, fetchRepositorySkills, language, markRepositorySyncCompleted, markRepositorySyncFailed])
 
+  /** 修复远程管理副本；本地仓库不会显示重新克隆入口。 */
   const handleRepair = useCallback(async () => {
     if (!repository) return
 
@@ -259,7 +284,7 @@ export function RepositoryDetailDrawer({ repository, isOpen, onClose, onNavigate
         }
 
         if (payload.status === 'success' && payload.repo) {
-          markRepositorySyncCompleted(payload.repo)
+          markRepositorySyncCompleted(payload.repo, payload.sync_action)
           await fetchRepositorySkills(repository.id)
           const latestSkills = useRepositoryStore.getState().repositorySkills.filter((skill) => skill.repo_id === repository.id)
           setSyncResultMessage(
@@ -295,15 +320,26 @@ export function RepositoryDetailDrawer({ repository, isOpen, onClose, onNavigate
     }
   }, [localPath])
   
-  const handleOpenFolder = useCallback(async () => {
-    if (!repository?.local_path) return
-    
+  /** 打开目录并统一展示目录失效或系统打开失败信息。 */
+  const openFolderWithFeedback = useCallback(async (folderPath: string) => {
+    setFolderAccessError(null)
     try {
-      await desktopApi.openFolder(repository.local_path)
+      await desktopApi.openFolder(folderPath)
     } catch (error) {
+      // 目录被移动、删除或权限变化时，向用户展示可操作的错误信息。
+      const detail = normalizeErrorMessage(error)
+      setFolderAccessError(language === 'zh'
+        ? `无法打开目录，请确认目录仍然存在且可访问：${detail}`
+        : `Unable to open the directory. Confirm that it still exists and is accessible: ${detail}`)
       console.error('Failed to open folder:', error)
     }
-  }, [repository])
+  }, [language])
+
+  /** 打开当前仓库根目录。 */
+  const handleOpenFolder = useCallback(async () => {
+    if (!repository?.local_path) return
+    await openFolderWithFeedback(repository.local_path)
+  }, [repository, openFolderWithFeedback])
 
   const getSkillFolderPath = useCallback((skill: Skill): string => {
     const filePath = skill.file_path
@@ -332,15 +368,11 @@ export function RepositoryDetailDrawer({ repository, isOpen, onClose, onNavigate
     }
   }, [getSkillFolderPath])
   
+  /** 打开技能所在目录，并复用仓库目录的可见错误提示。 */
   const handleOpenSkillFolder = useCallback(async (skill: Skill) => {
     const folderPath = getSkillFolderPath(skill)
-    
-    try {
-      await desktopApi.openFolder(folderPath)
-    } catch (error) {
-      console.error('Failed to open folder:', error)
-    }
-  }, [getSkillFolderPath])
+    await openFolderWithFeedback(folderPath)
+  }, [getSkillFolderPath, openFolderWithFeedback])
   
   const handleEditField = useCallback((field: string, value: string) => {
     setEditingField(field)
@@ -620,7 +652,10 @@ export function RepositoryDetailDrawer({ repository, isOpen, onClose, onNavigate
           <div className="repo-drawer-header-actions">
             <button
               className="repo-btn-delete"
-              onClick={() => setDeleteConfirmOpen(true)}
+              onClick={() => {
+                setDeleteError(null)
+                setDeleteConfirmOpen(true)
+              }}
               title={language === 'zh' ? '删除仓库' : 'Delete repository'}
             >
               <svg viewBox="0 0 20 20" fill="currentColor">
@@ -681,6 +716,16 @@ export function RepositoryDetailDrawer({ repository, isOpen, onClose, onNavigate
             </div>
             
             <div className="repo-drawer-meta-grid">
+              <div className="repo-drawer-meta-item">
+                <label>{language === 'zh' ? '仓库来源' : 'Repository Source'}</label>
+                <span className={`repo-source-badge ${repository.repo_type}`}>
+                  {repository.repo_type === 'local'
+                    ? (language === 'zh' ? '本地仓库' : 'Local repository')
+                    : (language === 'zh' ? '远程仓库' : 'Remote repository')}
+                </span>
+              </div>
+
+              {repository.url && (
               <div className="repo-drawer-meta-item repo-drawer-meta-item-full">
                 <label>{language === 'zh' ? '仓库地址' : 'Repository URL'}</label>
                 <button
@@ -695,6 +740,7 @@ export function RepositoryDetailDrawer({ repository, isOpen, onClose, onNavigate
                   </svg>
                 </button>
               </div>
+              )}
               
               <div className="repo-drawer-meta-item repo-drawer-meta-item-full">
                 <label>{language === 'zh' ? '存储位置' : 'Storage Location'}</label>
@@ -729,6 +775,14 @@ export function RepositoryDetailDrawer({ repository, isOpen, onClose, onNavigate
                     </button>
                   </div>
                 </div>
+                {folderAccessError && (
+                  <div className="repo-inline-error" role="alert">
+                    <div className="repo-inline-error-copy">
+                      <strong>{language === 'zh' ? '目录不可用' : 'Directory unavailable'}</strong>
+                      <span>{folderAccessError}</span>
+                    </div>
+                  </div>
+                )}
               </div>
               
               {/* 原仓库内路径字段，已注释移除 */}
@@ -975,7 +1029,8 @@ export function RepositoryDetailDrawer({ repository, isOpen, onClose, onNavigate
                   <div className="repo-inline-error-copy">
                     <strong>{language === 'zh' ? '同步失败' : 'Sync failed'}</strong>
                     <span>{syncError}</span>
-                    {(syncError.includes('no local path') || syncError.includes('No such file or directory')) && (
+                    {repository.repo_type === 'remote' &&
+                      (syncError.includes('no local path') || syncError.includes('No such file or directory')) && (
                       <button
                         className="repo-repair-btn"
                         onClick={handleRepair}
@@ -1206,7 +1261,10 @@ export function RepositoryDetailDrawer({ repository, isOpen, onClose, onNavigate
       
       {deleteConfirmOpen && (
         <>
-          <div className="repo-overlay" onClick={() => setDeleteConfirmOpen(false)} />
+          <div className="repo-overlay" onClick={() => {
+            setDeleteError(null)
+            setDeleteConfirmOpen(false)
+          }} />
           <div className="repo-confirm-modal">
             <div className="repo-confirm-icon">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -1217,11 +1275,24 @@ export function RepositoryDetailDrawer({ repository, isOpen, onClose, onNavigate
             <h3>{language === 'zh' ? '确认删除' : 'Confirm Delete'}</h3>
             <p>
               {language === 'zh' 
-                ? `确定要删除仓库 "${repository.name}" 吗？此操作无法撤销。` 
+                ? (repository.repo_type === 'local'
+                    ? `确定要移除仓库 "${repository.name}" 吗？本地目录和文件不会被删除。`
+                    : `确定要删除仓库 "${repository.name}" 吗？此操作无法撤销。`)
                 : `Are you sure you want to delete "${repository.name}"? This action cannot be undone.`}
             </p>
+            {deleteError && (
+              <div className="repo-inline-error" role="alert">
+                <div className="repo-inline-error-copy">
+                  <strong>{language === 'zh' ? '删除失败' : 'Delete failed'}</strong>
+                  <span>{deleteError}</span>
+                </div>
+              </div>
+            )}
             <div className="repo-confirm-actions">
-              <button className="repo-btn-ghost" onClick={() => setDeleteConfirmOpen(false)}>
+              <button className="repo-btn-ghost" onClick={() => {
+                setDeleteError(null)
+                setDeleteConfirmOpen(false)
+              }}>
                 {language === 'zh' ? '取消' : 'Cancel'}
               </button>
               <button className="repo-btn-danger" onClick={handleDeleteRepository}>

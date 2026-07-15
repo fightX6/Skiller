@@ -6905,7 +6905,46 @@ body {
   gap: 3px;
 }
 
-.repo-auth-toggle .repo-toggle {
+/* 仓库来源切换与本地目录选择保持现有表单视觉语言。 */
+.repo-source-toggle {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.repo-local-path-picker {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.repo-local-path-picker input {
+  flex: 1;
+  min-width: 0;
+}
+
+.repo-source-badge {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-color);
+}
+
+.repo-source-badge.local {
+  color: #2563eb;
+  background: rgba(37, 99, 235, 0.1);
+  border-color: rgba(37, 99, 235, 0.22);
+}
+
+.repo-auth-toggle .repo-toggle,
+.repo-source-toggle .repo-toggle {
   flex: 1;
   width: auto;
   height: auto;
@@ -6927,12 +6966,14 @@ body {
   box-sizing: border-box;
 }
 
-.repo-auth-toggle .repo-toggle:hover {
+.repo-auth-toggle .repo-toggle:hover,
+.repo-source-toggle .repo-toggle:hover {
   color: var(--text-primary);
   background: var(--bg-elevated);
 }
 
-.repo-auth-toggle .repo-toggle.active {
+.repo-auth-toggle .repo-toggle.active,
+.repo-source-toggle .repo-toggle.active {
   background: var(--bg-elevated);
   color: var(--accent-mint);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
@@ -11778,3 +11819,4 @@ align-items: center;
 .sk-distribution-skill-chip-collapse:hover {
   background: color-mix(in srgb, var(--text-secondary) 18%, transparent);
 }
+/* Skiller 全局界面样式。 */

@@ -1,7 +1,10 @@
+// 仓库添加弹窗，支持远程克隆与已有本地仓库纳管。
+
 import { useState, useCallback, useRef, useEffect } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { useRepositoryStore } from '../../stores/repositoryStore'
 import { useAppStore } from '../../stores/appStore'
+import { desktopApi } from '../../api/desktop'
 import type { CreateRepoRequest, RepoCloneProgress } from '../../types'
 
 interface RepositoryAddDialogProps {
@@ -10,6 +13,7 @@ interface RepositoryAddDialogProps {
 }
 
 type AuthMethod = 'http' | 'ssh'
+type RepositorySource = 'remote' | 'local'
 
 function isValidCron(expression: string): boolean {
   const parts = expression.trim().split(/\s+/)
@@ -24,11 +28,14 @@ function normalizeErrorMessage(error: unknown): string {
   return String(error)
 }
 
+/** 渲染远程与本地仓库共用的添加弹窗。 */
 export function RepositoryAddDialog({ isOpen, onClose }: RepositoryAddDialogProps) {
   const { language } = useAppStore()
   const { addRepository, cloningRepository, resetCloningState } = useRepositoryStore()
   
+  const [repoType, setRepoType] = useState<RepositorySource>('remote')
   const [repoUrl, setRepoUrl] = useState('')
+  const [localPath, setLocalPath] = useState('')
   const [repoName, setRepoName] = useState('')
   const [branch, setBranch] = useState('main')
   const [description, setDescription] = useState('')
@@ -89,9 +96,15 @@ export function RepositoryAddDialog({ isOpen, onClose }: RepositoryAddDialogProp
     }
   }, [cloneLogs, cloningRepository])
   
+  /** 按仓库来源校验当前表单。 */
   const validateForm = useCallback((): boolean => {
-    if (!repoUrl.trim()) {
+    if (repoType === 'remote' && !repoUrl.trim()) {
       setValidationError(language === 'zh' ? '请输入仓库地址' : 'Please enter repository URL')
+      return false
+    }
+
+    if (repoType === 'local' && !localPath.trim()) {
+      setValidationError(language === 'zh' ? '请选择本地 Git 仓库' : 'Please select a local Git repository')
       return false
     }
     
@@ -100,45 +113,76 @@ export function RepositoryAddDialog({ isOpen, onClose }: RepositoryAddDialogProp
       return false
     }
     
-    if (authMethod === 'http') {
+    if (repoType === 'remote' && authMethod === 'http') {
       if (!token.trim()) {
         setValidationError(language === 'zh' ? '请填写 Token' : 'Please provide a token')
         return false
       }
     }
     
-    if (syncSchedule && !isValidCron(syncSchedule)) {
+    if (repoType === 'remote' && syncSchedule && !isValidCron(syncSchedule)) {
       setValidationError(language === 'zh' ? 'Cron表达式格式错误' : 'Invalid cron expression')
       return false
     }
     
-    if (authMethod === 'ssh' && sshKey.trim() && !sshKey.includes('BEGIN') && !sshKey.includes('/') && !sshKey.startsWith('~')) {
+    if (
+      repoType === 'remote' &&
+      authMethod === 'ssh' &&
+      sshKey.trim() &&
+      !sshKey.includes('BEGIN') &&
+      !sshKey.includes('/') &&
+      !sshKey.startsWith('~')
+    ) {
       setValidationError(language === 'zh' ? 'SSH Key 请填写私钥内容或本机私钥文件路径' : 'SSH key must be a private key value or a local key file path')
       return false
     }
 
     setValidationError(null)
     return true
-  }, [repoUrl, repoName, authMethod, token, sshKey, syncSchedule, language])
+  }, [repoType, repoUrl, localPath, repoName, authMethod, token, sshKey, syncSchedule, language])
+
+  /** 选择已有本地 Git 仓库，并用目录名预填仓库名称。 */
+  const handleSelectLocalRepository = useCallback(async () => {
+    try {
+      const selectedPath = await desktopApi.selectFolder()
+      if (!selectedPath) return
+
+      setLocalPath(selectedPath)
+      const parts = selectedPath.replace(/\\/g, '/').split('/').filter(Boolean)
+      setRepoName(parts[parts.length - 1] || 'local-repository')
+      setValidationError(null)
+    } catch (error) {
+      setValidationError(normalizeErrorMessage(error))
+    }
+  }, [])
   
+  /** 提交当前来源对应的仓库创建请求。 */
   const handleSubmit = useCallback(async () => {
     if (!validateForm()) return
     
     cloneAbortedRef.current = false
     
     try {
-      const request: CreateRepoRequest = {
-        name: repoName.trim(),
-        url: repoUrl.trim(),
-        branch: branch.trim() || 'main',
-        description: description.trim() || undefined,
-        // skill_relative_path: skillRelativePath.trim() || undefined,
-        auth_method: authMethod,
-        username: authMethod === 'http' && username.trim() ? username.trim() : undefined,
-        token: authMethod === 'http' ? token.trim() : undefined,
-        ssh_key: authMethod === 'ssh' && sshKey.trim() ? sshKey.trim() : undefined,
-        sync_schedule: syncSchedule.trim() || undefined
-      }
+      // 判别联合类型保证本地模式不会携带远程认证字段。
+      const request: CreateRepoRequest = repoType === 'local'
+        ? {
+            repo_type: 'local',
+            name: repoName.trim(),
+            local_path: localPath.trim(),
+            description: description.trim() || undefined,
+          }
+        : {
+            repo_type: 'remote',
+            name: repoName.trim(),
+            url: repoUrl.trim(),
+            branch: branch.trim() || 'main',
+            description: description.trim() || undefined,
+            auth_method: authMethod,
+            username: authMethod === 'http' && username.trim() ? username.trim() : undefined,
+            token: authMethod === 'http' ? token.trim() : undefined,
+            ssh_key: authMethod === 'ssh' && sshKey.trim() ? sshKey.trim() : undefined,
+            sync_schedule: syncSchedule.trim() || undefined,
+          }
       
       const createdRepository = await addRepository(request)
       
@@ -171,8 +215,24 @@ export function RepositoryAddDialog({ isOpen, onClose }: RepositoryAddDialogProp
         console.error('Failed to add repository:', error)
       }
     }
-  }, [validateForm, repoName, repoUrl, branch, description, /* skillRelativePath, */ authMethod, username, token, sshKey, syncSchedule, addRepository, language])
+  }, [
+    validateForm,
+    repoType,
+    repoName,
+    repoUrl,
+    localPath,
+    branch,
+    description,
+    authMethod,
+    username,
+    token,
+    sshKey,
+    syncSchedule,
+    addRepository,
+    language,
+  ])
   
+  /** 关闭弹窗并清理远程和本地模式的临时状态。 */
   const handleClose = useCallback(() => {
     cloneAbortedRef.current = true
     
@@ -180,7 +240,9 @@ export function RepositoryAddDialog({ isOpen, onClose }: RepositoryAddDialogProp
       resetCloningState()
     }
     
+    setRepoType('remote')
     setRepoUrl('')
+    setLocalPath('')
     setRepoName('')
     setBranch('main')
     setDescription('')
@@ -245,28 +307,67 @@ export function RepositoryAddDialog({ isOpen, onClose }: RepositoryAddDialogProp
           )}
           
           <div className="repo-form-section">
-            {/* 第一行：仓库地址 */}
-            <div className="repo-field">
-              <label>{language === 'zh' ? '仓库地址' : 'Repository URL'}</label>
-              <input
-                type="text"
-                value={repoUrl}
-                onChange={handleUrlChange}
-                placeholder="https://github.com/user/repo.git"
-                autoFocus
-              />
+            {/* 来源切换决定显示远程地址或本地目录。 */}
+            <div
+              className="repo-source-toggle"
+              role="group"
+              aria-label={language === 'zh' ? '仓库来源' : 'Repository source'}
+            >
+              <button
+                type="button"
+                className={repoType === 'remote' ? 'repo-toggle active' : 'repo-toggle'}
+                onClick={() => setRepoType('remote')}
+              >
+                {language === 'zh' ? '远程仓库' : 'Remote repository'}
+              </button>
+              <button
+                type="button"
+                className={repoType === 'local' ? 'repo-toggle active' : 'repo-toggle'}
+                onClick={() => setRepoType('local')}
+              >
+                {language === 'zh' ? '本地仓库' : 'Local repository'}
+              </button>
             </div>
+
+            {repoType === 'remote' ? (
+              <div className="repo-field">
+                <label>{language === 'zh' ? '仓库地址' : 'Repository URL'}</label>
+                <input
+                  type="text"
+                  value={repoUrl}
+                  onChange={handleUrlChange}
+                  placeholder="https://github.com/user/repo.git"
+                  autoFocus
+                />
+              </div>
+            ) : (
+              <div className="repo-field">
+                <label>{language === 'zh' ? '本地仓库目录' : 'Local repository folder'}</label>
+                <div className="repo-local-path-picker">
+                  <input
+                    type="text"
+                    value={localPath}
+                    readOnly
+                    placeholder={language === 'zh' ? '请选择包含 .git 的目录' : 'Select a folder containing .git'}
+                  />
+                  <button type="button" className="repo-btn-ghost" onClick={handleSelectLocalRepository}>
+                    {language === 'zh' ? '选择目录' : 'Choose folder'}
+                  </button>
+                </div>
+              </div>
+            )}
             
-            {/* 第二行：分支 */}
-            <div className="repo-field">
-              <label>{language === 'zh' ? '分支' : 'Branch'}</label>
-              <input
-                type="text"
-                value={branch}
-                onChange={(e) => setBranch(e.target.value)}
-                placeholder="main"
-              />
-            </div>
+            {repoType === 'remote' && (
+              <div className="repo-field">
+                <label>{language === 'zh' ? '分支' : 'Branch'}</label>
+                <input
+                  type="text"
+                  value={branch}
+                  onChange={(e) => setBranch(e.target.value)}
+                  placeholder="main"
+                />
+              </div>
+            )}
             
             {/* 原第二行：分支 + 仓库内skill路径 */}
             {/* <div className="repo-field-row">
@@ -312,7 +413,9 @@ export function RepositoryAddDialog({ isOpen, onClose }: RepositoryAddDialogProp
               />
             </div>
           </div>
-          
+
+          {repoType === 'remote' && (
+          <>
           <div className="repo-form-section">
             <div className="repo-section-header">
               <label>{language === 'zh' ? '认证方式' : 'Authentication'}</label>
@@ -427,6 +530,8 @@ export function RepositoryAddDialog({ isOpen, onClose }: RepositoryAddDialogProp
               </div>
             </div>
           )}
+          </>
+          )}
 
           {cloneLogs.length > 0 && (
             <div className="repo-form-section">
@@ -456,8 +561,10 @@ export function RepositoryAddDialog({ isOpen, onClose }: RepositoryAddDialogProp
             onClick={handleSubmit}
             disabled={cloningRepository}
           >
-            {cloningRepository 
-              ? (language === 'zh' ? '克隆中...' : 'Cloning...') 
+            {cloningRepository
+              ? (repoType === 'local'
+                  ? (language === 'zh' ? '扫描中...' : 'Scanning...')
+                  : (language === 'zh' ? '克隆中...' : 'Cloning...'))
               : (language === 'zh' ? '添加' : 'Add')
             }
           </button>

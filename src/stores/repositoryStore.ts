@@ -1,5 +1,14 @@
+// 仓库管理状态与 Tauri IPC 操作封装。
+
 import { create } from 'zustand'
-import type { Repo, CreateRepoRequest, UpdateRepoRequest, Skill, SortOption } from '../types'
+import type {
+  Repo,
+  CreateRepoRequest,
+  UpdateRepoRequest,
+  Skill,
+  SortOption,
+  RepoSyncAction,
+} from '../types'
 import { DEFAULT_SORT, SORT_OPTIONS } from '../types'
 import { repoApi } from '../api/repo'
 import { skillApi } from '../api/skill'
@@ -16,6 +25,7 @@ interface RepositoryState {
   cloningRepository: boolean
   cloneProgress: string | null
   syncingRepositoryIds: string[]
+  lastSyncActions: Record<string, RepoSyncAction | undefined>
   
   fetchRepositories: () => Promise<void>
   addRepository: (request: CreateRepoRequest) => Promise<Repo>
@@ -25,7 +35,7 @@ interface RepositoryState {
   repairRepository: (id: string, requestId: string) => Promise<string>
   fetchRepositorySkills: (repoId: string) => Promise<void>
   markRepositorySyncStarted: (id: string) => void
-  markRepositorySyncCompleted: (repo: Repo) => void
+  markRepositorySyncCompleted: (repo: Repo, syncAction?: RepoSyncAction | null) => void
   markRepositorySyncFailed: (id: string) => void
   resetCloningState: () => void
   selectRepository: (id: string | null) => void
@@ -61,6 +71,7 @@ export const useRepositoryStore = create<RepositoryState>((set, get) => ({
   cloningRepository: false,
   cloneProgress: null,
   syncingRepositoryIds: [],
+  lastSyncActions: {},
   
   fetchRepositories: async () => {
     set({ loading: true, error: null })
@@ -72,6 +83,7 @@ export const useRepositoryStore = create<RepositoryState>((set, get) => ({
     }
   },
   
+  // 添加过程统一覆盖远程克隆与本地目录扫描。
   addRepository: async (request: CreateRepoRequest) => {
     set({ cloningRepository: true, cloneProgress: null, error: null })
     try {
@@ -158,7 +170,8 @@ export const useRepositoryStore = create<RepositoryState>((set, get) => ({
     }))
   },
 
-  markRepositorySyncCompleted: (repo: Repo) => {
+  // 保存刷新后的仓库实体和实际执行动作，供界面展示安全提示。
+  markRepositorySyncCompleted: (repo: Repo, syncAction?: RepoSyncAction | null) => {
     set((state) => ({
       repositories: state.repositories.map((item) =>
         item.id === repo.id
@@ -176,6 +189,10 @@ export const useRepositoryStore = create<RepositoryState>((set, get) => ({
           : item,
       ),
       syncingRepositoryIds: state.syncingRepositoryIds.filter((repoId) => repoId !== repo.id),
+      lastSyncActions: {
+        ...state.lastSyncActions,
+        [repo.id]: syncAction ?? undefined,
+      },
     }))
   },
 
@@ -228,7 +245,8 @@ export const useRepositoryStore = create<RepositoryState>((set, get) => ({
       result = result.filter((repo) => 
         repo.name.toLowerCase().includes(normalized) ||
         (repo.description && repo.description.toLowerCase().includes(normalized)) ||
-        repo.url.toLowerCase().includes(normalized)
+        repo.url.toLowerCase().includes(normalized) ||
+        (repo.local_path && repo.local_path.toLowerCase().includes(normalized))
       )
     }
 
