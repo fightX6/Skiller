@@ -1,6 +1,7 @@
 //! 仓库管理服务，负责远程副本与用户本地仓库的安全生命周期。
 
 use rusqlite::Connection;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -581,6 +582,28 @@ fn get_repo_by_id(conn: &Connection, id: &str) -> Result<Repo, SkillerError> {
     .map_err(|_| SkillerError::RepoNotFound(id.to_string()))
 }
 
+/// 计算 Skill 目录优先级，约定的 skills 目录优先，仓库根目录仅作为兜底。
+fn skill_directory_priority(scan_base: &Path, skill_dir: &Path) -> u8 {
+    let relative = match skill_dir.strip_prefix(scan_base) {
+        Ok(relative) => relative,
+        Err(_) => return 3,
+    };
+
+    if relative.as_os_str().is_empty() {
+        return 2;
+    }
+
+    if relative
+        .components()
+        .next()
+        .is_some_and(|component| component.as_os_str() == "skills")
+    {
+        return 0;
+    }
+
+    1
+}
+
 /// 扫描仓库并构造待写入的 Skill 请求，不提前修改数据库。
 fn discover_repo_skills(repo: &Repo) -> Result<Vec<CreateSkillRequest>, SkillerError> {
     let local_path = match &repo.local_path {
@@ -621,7 +644,14 @@ fn discover_repo_skills(repo: &Repo) -> Result<Vec<CreateSkillRequest>, SkillerE
     }
 
     find_all_skill_directories(&scan_base_path, &mut found_skill_dirs, 0)?;
+    found_skill_dirs.sort_by(|left, right| {
+        skill_directory_priority(&scan_base_path, left)
+            .cmp(&skill_directory_priority(&scan_base_path, right))
+            .then_with(|| left.cmp(right))
+    });
+
     let mut discovered = Vec::new();
+    let mut discovered_names = HashSet::new();
 
     for skill_dir in found_skill_dirs {
         let skill_name = skill_dir
@@ -653,17 +683,20 @@ fn discover_repo_skills(repo: &Repo) -> Result<Vec<CreateSkillRequest>, SkillerE
                     sanitized_name
                 };
 
-                discovered.push(CreateSkillRequest {
-                    name: final_name,
-                    description,
-                    file_path: skill_md.to_string_lossy().to_string(),
-                    source: "repository".to_string(),
-                    source_metadata: Some(SourceMetadata::Repository {
-                        repo_id: repo.id.clone(),
-                    }),
-                    repo_id: Some(repo.id.clone()),
-                    tags: vec![],
-                });
+                // 同名 Skill 只保留优先级更高的目录，避免根目录覆盖 skills/ 下的实际 Skill。
+                if discovered_names.insert(final_name.clone()) {
+                    discovered.push(CreateSkillRequest {
+                        name: final_name,
+                        description,
+                        file_path: skill_md.to_string_lossy().to_string(),
+                        source: "repository".to_string(),
+                        source_metadata: Some(SourceMetadata::Repository {
+                            repo_id: repo.id.clone(),
+                        }),
+                        repo_id: Some(repo.id.clone()),
+                        tags: vec![],
+                    });
+                }
             }
             Err(e) => {
                 eprintln!("Warning: Failed to parse {}: {}", skill_md.display(), e);
@@ -942,6 +975,41 @@ mod tests {
         let skill_names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
         assert!(skill_names.contains(&"Root Skill"));
         assert!(skill_names.contains(&"Nested Skill"));
+
+        fs::remove_dir_all(&repo_dir).expect("cleanup temp dir");
+    }
+
+    /// 验证同名 Skill 同时存在于仓库根目录和 skills/ 时，优先使用 skills/ 下的目录。
+    #[test]
+    fn scan_and_create_skills_prefers_skills_directory_for_duplicate_name() {
+        let conn = create_test_connection().expect("create test db");
+        let repo_dir = unique_temp_dir("repo-prefer-skills-directory");
+        let nested_skill_dir = repo_dir.join("skills").join("same-name-skill");
+
+        fs::create_dir_all(&nested_skill_dir).expect("create nested skill directory");
+        fs::write(
+            repo_dir.join("SKILL.md"),
+            "---\nname: Same Name Skill\ndescription: root fallback\n---\n",
+        )
+        .expect("write root skill");
+        fs::write(
+            nested_skill_dir.join("SKILL.md"),
+            "---\nname: Same Name Skill\ndescription: preferred skill\n---\n",
+        )
+        .expect("write nested skill");
+
+        let repo = create_repo(&repo_dir, None);
+        insert_repo(&conn, &repo);
+
+        let created = scan_and_create_skills(&conn, &repo).expect("scan repo skills");
+        let skills =
+            skill_service::get_skills_by_repo_id(&conn, &repo.id).expect("load repo skills");
+
+        assert_eq!(created, 1);
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "Same Name Skill");
+        assert_eq!(skills[0].description.as_deref(), Some("preferred skill"));
+        assert_eq!(skills[0].file_path, nested_skill_dir.join("SKILL.md").to_string_lossy());
 
         fs::remove_dir_all(&repo_dir).expect("cleanup temp dir");
     }

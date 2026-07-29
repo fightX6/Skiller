@@ -519,6 +519,32 @@ fn copy_directory_to_target(source: &Path, target: &Path) -> Result<(), String> 
     Ok(())
 }
 
+/// 将仓库中的 Skill 内容复制到技能中心，并排除版本控制元数据。
+fn copy_repository_skill_to_target(source: &Path, target: &Path) -> Result<(), String> {
+    fs::create_dir_all(target).map_err(|e| e.to_string())?;
+
+    for entry in fs::read_dir(source).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let name_text = name.to_string_lossy();
+
+        // 仓库根目录本身也是 Skill 时，不能把版本控制目录复制进技能中心。
+        if matches!(name_text.as_ref(), ".git" | ".hg" | ".svn") {
+            continue;
+        }
+
+        let source_entry = entry.path();
+        let target_entry = target.join(&name);
+        if source_entry.is_dir() {
+            copy_directory_to_target(&source_entry, &target_entry)?;
+        } else {
+            fs::copy(&source_entry, &target_entry).map_err(|e| e.to_string())?;
+        }
+    }
+
+    Ok(())
+}
+
 fn source_metadata_path(skill_dir: &Path) -> PathBuf {
     skill_dir.join(SKILLER_SOURCE_METADATA_FILE)
 }
@@ -1155,7 +1181,7 @@ pub fn copy_skill(repo_id: String, skill_path: String) -> Result<String, String>
         return Err(format!("Skill '{}' already exists in skill center", skill_name));
     }
     
-    copy_directory_to_target(&skill_dir, &target_dir)?;
+    copy_repository_skill_to_target(&skill_dir, &target_dir)?;
     write_source_metadata(
         &target_dir,
         &FileSkillSourceMetadata::Repository { repo_id },
@@ -2156,8 +2182,9 @@ pub fn export_skills(
 #[cfg(test)]
 mod tests {
     use super::{
-        cancel_npx_skill_import, confirm_npx_skill_import, parse_npx_find_output,
-        parse_npx_skill_command, prepare_npx_skill_import_impl, resolve_skill_md_path,
+        cancel_npx_skill_import, confirm_npx_skill_import, copy_repository_skill_to_target,
+        parse_npx_find_output, parse_npx_skill_command, prepare_npx_skill_import_impl,
+        resolve_skill_md_path,
     };
     use git2::{Repository, Signature};
     use std::fs;
@@ -2227,6 +2254,30 @@ mod tests {
             .expect("commit");
 
         repo_dir
+    }
+
+    /// 验证仓库名与 Skill 名相同时，只复制 Skill 内容而不携带 Git 元数据。
+    #[test]
+    fn copies_same_named_repository_skill_without_git_metadata() {
+        let temp_dir = TestDir::new("copy-same-name");
+        let source_dir = temp_dir.path().join("source").join("demo-skill");
+        let target_dir = temp_dir.path().join("target").join("demo-skill");
+        fs::create_dir_all(source_dir.join(".git")).expect("create git metadata directory");
+        fs::create_dir_all(source_dir.join("scripts")).expect("create skill scripts directory");
+        fs::write(source_dir.join("SKILL.md"), "---\nname: demo-skill\n---\n")
+            .expect("write skill file");
+        fs::write(source_dir.join(".git").join("config"), "repository metadata\n")
+            .expect("write git metadata");
+        fs::write(source_dir.join("scripts").join("run.py"), "print('ok')\n")
+            .expect("write skill resource");
+
+        copy_repository_skill_to_target(&source_dir, &target_dir)
+            .expect("copy repository skill directory");
+
+        assert!(target_dir.join("SKILL.md").exists());
+        assert!(target_dir.join("scripts").join("run.py").exists());
+        assert!(!target_dir.join(".git").exists());
+        assert!(!target_dir.join("demo-skill").join("SKILL.md").exists());
     }
 
     #[test]
